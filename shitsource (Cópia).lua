@@ -68,30 +68,56 @@ local function addToggle(section, id, title, key, desc)
     })
 end
 
+local setIdentity = setthreadidentity or setidentity or set_thread_identity or setthreadcontext
+    or (syn and syn.set_thread_identity)
+if not setIdentity then
+    warn("[Bone Hub] Executor sem setthreadidentity")
+end
+local function elevate()
+    if setIdentity then pcall(setIdentity, 8) end
+end
+
 local previous = {}
+local trialLog = false
+local trialSince, trialBlockedUntil = nil, 0
 local function report(p, text)
     if previous[p] ~= text then
-        previous[p] = text
+        if trialLog then print("[Bone Hub] Trial: " .. tostring(text)) end
+        elevate()
         p:SetDesc(text)
+        previous[p] = text
     end
 end
 local function notify(t, c)
+    elevate()
     Fluent:Notify({Title = t, Content = tostring(c), Duration = 4})
 end
 
 local modules = {}
+local modErrors = {}
+local function modFail(path, why)
+    if modErrors[path] ~= why then
+        modErrors[path] = why
+        warn("[Bone Hub] Modulo " .. path .. ": " .. why)
+    end
+end
 local function mod(key, path)
     if modules[key] then return modules[key] end
     local obj = RS
     for name in path:gmatch("[^/]+") do
         obj = obj and obj:FindFirstChild(name)
     end
-    if not obj or not obj:IsA("ModuleScript") then return nil end
+    if not obj or not obj:IsA("ModuleScript") then
+        modFail(path, "nao encontrado")
+        return nil
+    end
     local ok, res = pcall(require, obj)
+    elevate()
     if ok then
         modules[key] = res
         return res
     end
+    modFail(path, "require falhou: " .. tostring(res))
 end
 
 local function service(n) return mod("s:" .. n, "Shared/Services/" .. n) end
@@ -140,7 +166,10 @@ local distance = 12
 local farmWorld = "DBZ"
 local questWorld = "DBZ"
 local pickedMobs = {}
-local selectedFighters = {}
+local targetUids = {}
+local fighterRank = {}
+local currentFuseUid = nil
+local fighterIds = {}
 local normalRarity = {}
 local shinyRarity = {}
 local trialTarget = "Nearest"
@@ -194,6 +223,8 @@ local function alive(model)
     if not mobPosition(model) then return false end
     local h = model:FindFirstChild("Health")
     if h and (h:IsA("NumberValue") or h:IsA("IntValue")) and h.Value <= 0 then return false end
+    local hpAttr = tonumber(model:GetAttribute("Health") or model:GetAttribute("HP"))
+    if hpAttr and hpAttr <= 0 then return false end
     local humanoid = model:FindFirstChildOfClass("Humanoid")
     return not humanoid or humanoid.Health > 0
 end
@@ -736,6 +767,7 @@ end
 
 local function refreshMobs()
     local names = currentWorldMobs()
+    elevate()
     mobDropdown:SetValues(names)
     local valid = {}
     for _, n in ipairs(names) do valid[n] = true end
@@ -806,6 +838,21 @@ addToggle(feature, "EquipBest", "Auto Equip Best", "equip")
 addToggle(feature, "Unlock", "Auto Unlock Next World", "unlock", "May spend Yen to purchase a world")
 addToggle(feature, "AutoMagnet", "Auto Magnet (Infinite)", "magnet")
 
+feature:AddButton({Title = "Diagnostico (ver F9)", Callback = function()
+    local bad = {}
+    local function check(label, value)
+        print("[Bone Hub] " .. label .. ": " .. (value and "OK" or "FALHOU"))
+        if not value then table.insert(bad, label) end
+    end
+    for _, n in ipairs({"CombatService", "UnitsService", "TravelService", "QuestsService", "SummonService", "RaidsService", "TrialService"}) do
+        check(n, service(n))
+    end
+    check("DataService", readData())
+    check("UnitStats", shared("UnitStats"))
+    check("Units", info("Units"))
+    notify("Diagnostico", #bad == 0 and "Tudo carregou" or ("Falhou: " .. table.concat(bad, ", ")))
+end})
+
 feature:AddButton({Title = "Redeem All Codes", Callback = function()
     task.spawn(function()
         local s = service("CodesService")
@@ -827,16 +874,29 @@ feature:AddButton({Title = "Redeem All Codes", Callback = function()
     end)
 end})
 
+local starChoice = "Mundo atual"
+star:AddDropdown("StarChoice", {
+    Title = "Selecionar Estrela",
+    Values = {"Mundo atual", "DBZ", "Naruto", "OnePiece", "MHA"},
+    Default = 1,
+    Multi = false,
+    Callback = function(v) starChoice = v end
+})
+addToggle(star, "RemoteFarm", "Atacar de longe + Star", "combo", "Usa os mobs da aba Main; teleporta so para coletar")
 addToggle(star, "AutoStar", "Auto Star", "summon", "Uses Yen; travels to the star automatically")
 
 local fDropdown = inventory:AddDropdown("Fighters", {
-    Title = "Select Fighters to Fuse",
+    Title = "Bonecos que recebem o Fuse",
     Values = {"Refresh fighters"},
     Default = {},
     Multi = true,
     AllowNull = true,
     Callback = function(v)
-        selectedFighters = type(v) == "table" and v or {}
+        local picked = {}
+        for label, on in pairs(type(v) == "table" and v or {}) do
+            if on and fighterIds[label] then picked[fighterIds[label]] = true end
+        end
+        targetUids = picked
     end
 })
 local rarities = {"Common", "Rare", "Epic", "Legendary", "Mythical", "Secret", "Special", "Raid"}
@@ -856,21 +916,49 @@ inventory:AddDropdown("ShinyRarity", {
     AllowNull = true,
     Callback = function(v) shinyRarity = type(v) == "table" and v or {} end
 })
-inventory:AddButton({Title = "Refresh Fighters", Callback = function()
+local function refreshFighters()
     local d = readData()
-    local names, seen = {}, {}
-    if d and type(d.Units) == "table" then
-        for _, u in pairs(d.Units) do
-            if type(u) == "table" and type(u.Name) == "string" and not seen[u.Name] then
-                seen[u.Name] = true
-                table.insert(names, u.Name)
-            end
+    if not d or type(d.Units) ~= "table" then
+        notify("Fighters", "Dados do jogo nao carregaram")
+        return
+    end
+    local equipped = {}
+    for _, uid in pairs(d.EquippedUnits or {}) do equipped[uid] = true end
+    local rows = {}
+    for uid, u in pairs(d.Units) do
+        if type(u) == "table" and type(u.Name) == "string" then
+            local text = u.Name
+            if u.Level then text = text .. " Lv." .. tostring(u.Level) end
+            if u.Shiny then text = text .. " Shiny" end
+            if equipped[uid] then text = text .. " [equipado]" end
+            table.insert(rows, {uid = uid, text = text, first = equipped[uid] and 0 or 1})
         end
     end
-    table.sort(names)
-    if #names == 0 then names = {"No fighters"} end
+    table.sort(rows, function(x, y)
+        if x.first ~= y.first then return x.first < y.first end
+        if x.text ~= y.text then return x.text < y.text end
+        return tostring(x.uid) < tostring(y.uid)
+    end)
+    local names, chosen = {}, {}
+    fighterIds = {}
+    fighterRank = {}
+    for i, row in ipairs(rows) do
+        local label = i .. ". " .. row.text
+        fighterIds[label] = row.uid
+        names[i] = label
+        fighterRank[row.uid] = i
+        if targetUids[row.uid] then chosen[label] = true end
+    end
+    elevate()
     fDropdown:SetValues(names)
-end})
+    fDropdown:SetValue(chosen)
+    notify("Fighters", #names .. " bonecos na lista")
+end
+inventory:AddButton({Title = "Refresh Fighters", Callback = refreshFighters})
+task.delay(3, function()
+    local ok, err = pcall(refreshFighters)
+    if not ok then warn("[Bone Hub] Fighters:", err) end
+end)
 addToggle(inventory, "AutoFuse", "Auto Fuse", "fuse", "Consumes selected materials")
 addToggle(inventory, "AutoSell", "Auto Sell when ALL Max Lvl", "sell", "Sells only selected materials; check rarities")
 
@@ -1129,6 +1217,10 @@ local function starStep(c, h, r)
         return
     end
     local world = currentWorld()
+    if starChoice ~= "Mundo atual" then
+        world = starChoice
+        if not moveWorld(world) then return end
+    end
     local starName = starByWorld[world]
     if not starName then
         report(status, "No star mapped for " .. tostring(world))
@@ -1155,6 +1247,7 @@ local function starStep(c, h, r)
         local ok, slots = pcall(function() return s:GetFreeSlots() end)
         if ok and type(slots) == "number" and slots <= 0 then
             cfg.summon = false
+            elevate()
             Fluent.Options.AutoStar:SetValue(false)
             report(status, "Inventory full")
             return
@@ -1170,6 +1263,70 @@ local function starStep(c, h, r)
             cooldown.summon = os.clock() + 5
         end
     end
+end
+
+local comboTarget, comboPos
+local collectUntil = 0
+local comboBusyAt = 0
+local comboSkip = setmetatable({}, {__mode = "k"})
+local function comboStep(c, h, r)
+    if starChoice ~= "Mundo atual" and starChoice ~= farmWorld then
+        report(status, "Estrela e mobs precisam ser do mesmo mundo")
+        return
+    end
+    if os.clock() < collectUntil then return end
+    local finished = comboTarget and not alive(comboTarget)
+    if comboTarget and not finished then
+        local combat = service("CombatService")
+        if combat and combat.GetUnitsOn then
+            local ok, count = pcall(function() return #combat:GetUnitsOn(comboTarget) end)
+            if ok and count > 0 then
+                comboBusyAt = os.clock()
+            elseif ok and os.clock() - comboBusyAt > 4 then
+                finished = true
+                comboSkip[comboTarget] = os.clock() + 5
+                pcall(function() combat:WithdrawFrom(comboTarget) end)
+            end
+        end
+    end
+    if finished then
+        print("[Bone Hub] Combo: alvo encerrado " .. comboTarget.Name)
+        comboTarget = nil
+        if comboPos then
+            c:PivotTo(CFrame.new(comboPos + Vector3.new(0, 3, 0)))
+            collectUntil = os.clock() + 1.5
+            report(status, "Coletando gold")
+            return
+        end
+    end
+    if not comboTarget then
+        local filter = not cfg.nearest and pickedMobs or nil
+        if filter and not next(filter) then
+            report(status, "Select mobs first")
+        else
+            local best
+            for _, m in ipairs(collectEnemies(false)) do
+                local pos = mobPosition(m)
+                if pos and (not filter or selected(filter, m.Name)) and (comboSkip[m] or 0) <= os.clock() then
+                    local dist = (pos - r.Position).Magnitude
+                    if not best or dist < best then best, comboTarget = dist, m end
+                end
+            end
+            comboBusyAt = os.clock()
+            if not comboTarget then report(status, "Esperando mob renascer") end
+        end
+    end
+    if comboTarget then
+        comboPos = mobPosition(comboTarget)
+        local combat = service("CombatService")
+        local units = service("UnitsService")
+        if combat and units and ready("comboSend", 0.5) then
+            if forceAttack(comboTarget, combat, units, r) then
+                lastSentTarget = comboTarget
+            end
+        end
+    end
+    starStep(c, h, r)
 end
 
 local returnStack = {}
@@ -1203,12 +1360,16 @@ local function isEligible(name, t, raids)
             trialSeeking = false
             return false
         end
-        if isInsideTrial() then return true end
+        if isInsideTrial() then
+            trialSince = nil
+            return true
+        end
+        if os.clock() < trialBlockedUntil then return false end
         return t and (trialSeeking or t:IsAtEntrance() or t:IsAtDoor() or t:IsDoorOpen("Lesser")) or false
     elseif name == "Quest" then
         return cfg.quest or cfg.smart
     elseif name == "Farm" then
-        return cfg.farm or cfg.nearest
+        return cfg.farm or cfg.nearest or cfg.combo
     elseif name == "Star" then
         return cfg.summon
     end
@@ -1453,7 +1614,13 @@ local function doTrialJoinFlow(c, h, r)
         return true
     end
     if isInsideTrial() then return false end
-    if currentWorld() ~= "Trial" then
+    local travel = service("TravelService")
+    local canTravel = false
+    if travel and travel.IsUnlocked then
+        local ok, res = pcall(function() return travel:IsUnlocked("Trial") end)
+        canTravel = ok and res == true
+    end
+    if canTravel and currentWorld() ~= "Trial" then
         if not moveWorld("Trial") then
             report(status, "Traveling to Trial world")
             return true
@@ -1823,6 +1990,19 @@ local function mainStep()
     end
 
     local nextJob = decideJob(t, raidService)
+    trialLog = nextJob == "Trial"
+    if nextJob == "Trial" and not isInsideTrial() then
+        trialSince = trialSince or os.clock()
+        if os.clock() - trialSince > 90 then
+            trialSeeking = false
+            trialSince = nil
+            trialBlockedUntil = os.clock() + 600
+            notify("Trial", "Nao consegui entrar; voltando ao farm")
+            return
+        end
+    else
+        trialSince = nil
+    end
     switchActivity(nextJob, r)
     if not restorePosition(c, h, r) then return end
 
@@ -1873,7 +2053,9 @@ local function mainStep()
         questStep(c, h, r)
     elseif nextJob == "Farm" then
         if not moveWorld(farmWorld) then return end
-        if cfg.nearest then
+        if cfg.combo then
+            comboStep(c, h, r)
+        elseif cfg.nearest then
             nearestFarmStep(c, h, r)
         else
             local filter = pickedMobs
@@ -1902,7 +2084,10 @@ local function inventoryStep()
     local unitDefs = info("Units")
     local stats = shared("UnitStats")
     local units = service("UnitsService")
-    if not data or type(data.Units) ~= "table" or type(data.EquippedUnits) ~= "table" or not unitDefs or not stats or not units or not units.Network then return end
+    if not data or type(data.Units) ~= "table" or type(data.EquippedUnits) ~= "table" or not unitDefs or not stats or not units or not units.Network then
+        notify("Fuse/Sell", "Dados do jogo nao carregaram (veja F9)")
+        return
+    end
     local equipped = {}
     for _, uid in pairs(data.EquippedUnits) do
         if type(uid) == "string" then equipped[uid] = true end
@@ -1911,7 +2096,7 @@ local function inventoryStep()
     for uid, record in pairs(data.Units) do
         if type(uid) == "string" and type(record) == "table" and unitDefs[record.Name] then
             total = total + 1
-            if selected(selectedFighters, record.Name) then
+            if targetUids[uid] then
                 table.insert(targets, {uid = uid, record = record})
             elseif record.Locked ~= true and not equipped[uid] then
                 local rarity = unitDefs[record.Name].Rarity
@@ -1920,14 +2105,30 @@ local function inventoryStep()
             end
         end
     end
-    if #targets == 0 or #materials == 0 or total <= 1 then return end
-    table.sort(targets, function(a, b) return a.uid < b.uid end)
+    if #targets == 0 then
+        notify("Fuse/Sell", "Escolha os bonecos que recebem o fuse (Refresh Fighters)")
+        return
+    end
+    if #materials == 0 or total <= 1 then
+        notify("Fuse/Sell", "Sem material: marque raridades; equipados e travados nao contam")
+        return
+    end
+    table.sort(targets, function(a, b)
+        return (fighterRank[a.uid] or math.huge) < (fighterRank[b.uid] or math.huge)
+    end)
     local target, allMax = nil, true
     for _, x in ipairs(targets) do
         if not stats.IsMaxLevel(x.record) then
             target = target or x.uid
             allMax = false
         end
+    end
+    for _, x in ipairs(targets) do
+        if x.uid == currentFuseUid and not stats.IsMaxLevel(x.record) then target = x.uid end
+    end
+    if target and target ~= currentFuseUid then
+        currentFuseUid = target
+        notify("Auto Fuse", "Upando o boneco " .. tostring(fighterRank[target] or "?") .. " da lista")
     end
     local batch = {}
     for i = 1, math.min(#materials, 20, total - 1) do batch[i] = materials[i] end
@@ -1936,6 +2137,7 @@ local function inventoryStep()
         local result = units:Fuse(batch, target)
         if type(result) ~= "table" or result.Refusal then
             cfg.fuse = false
+            elevate()
             Fluent.Options.AutoFuse:SetValue(false)
             notify("Auto Fuse", type(result) == "table" and result.Refusal or "Error")
         end
@@ -1943,6 +2145,7 @@ local function inventoryStep()
         local result = units:MassSell(batch)
         if type(result) ~= "table" or result.Refusal then
             cfg.sell = false
+            elevate()
             Fluent.Options.AutoSell:SetValue(false)
             notify("Auto Sell", type(result) == "table" and result.Refusal or "Error")
         end
@@ -2084,7 +2287,7 @@ task.spawn(function()
             "Achievement", "RaidTicket", "Wheel", "EquipBest", "Unlock",
             "AutoStar", "AutoFuse", "AutoSell", "JoinTrial", "TrialFarm",
             "TrialClose", "RaidJoin", "RaidFarm", "WebhookEnabled", "WebhookURL", "AutoMagnet",
-            "TrialLeave"
+            "TrialLeave", "RemoteFarm"
         })
         Interface:SetFolder("BoneHub")
         Save:SetFolder("BoneHub/Decompileeed")
